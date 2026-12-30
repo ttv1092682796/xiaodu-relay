@@ -4,6 +4,9 @@ from urllib.parse import urlparse, parse_qs
 
 queues = {}
 last_seen = {}
+frames = {}
+accounts = {}
+shares = {}
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -21,6 +24,8 @@ class H(BaseHTTPRequestHandler):
             last_seen[code] = time.time()
             cmds = queues.pop(code, [])
             self._json({"cmds": cmds})
+        elif u.path == "/frame":
+            self._json({"frame": frames.get(code, "")})
         elif u.path == "/status":
             seen = last_seen.get(code, 0)
             self._json({"online": time.time() - seen < 15, "last_seen": seen})
@@ -40,6 +45,32 @@ class H(BaseHTTPRequestHandler):
                 self._json({"ok": True})
             else:
                 self._json({"ok": False}, 400)
+        elif u.path in ("/register", "/login"):
+            user = data.get("user", ""); pwd = data.get("pwd", "")
+            if not user or not pwd:
+                self._json({"ok": False, "msg": "账号密码不能为空"})
+            elif u.path == "/register":
+                if user in accounts:
+                    self._json({"ok": False, "msg": "账号已存在"})
+                else:
+                    accounts[user] = pwd
+                    self._json({"ok": True, "msg": "注册成功"})
+            else:
+                self._json({"ok": accounts.get(user) == pwd,
+                            "msg": "登录成功" if accounts.get(user) == pwd else "账号或密码错误"})
+        elif u.path == "/share":
+            code = data.get("code", ""); user = data.get("user", "")
+            if code and user:
+                shares.setdefault(code, set()).add(user)
+                self._json({"ok": True, "members": list(shares[code])})
+            else:
+                self._json({"ok": False}, 400)
+        elif u.path == "/frame":
+            code = data.get("code", "")
+            if code:
+                frames[code] = data.get("frame", "")
+                last_seen[code] = time.time()
+            self._json({"ok": True})
         else:
             self._json({"ok": False}, 404)
 
