@@ -1,4 +1,5 @@
-import os, json, time
+import os, json, time, base64, threading, uuid
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -7,6 +8,11 @@ last_seen = {}
 frames = {}
 accounts = {}
 shares = {}
+# --- PlanYourTV remote tunnel ---
+tv_lock = threading.Lock()
+tv_queues = {}    # code -> deque of request dicts
+tv_pending = {}   # id -> {event, resp}
+tv_waiters = {}   # code -> threading.Event (signalled when a request arrives)
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -17,10 +23,74 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+    def _tv_tunnel(self, method):
+        # /tv/<code>/<rest...> -> forward to TV as /<code>/<rest...>
+        u = urlparse(self.path)
+        parts = u.path.split('/', 3)  # ['', 'tv', code, rest]
+        code = parts[2] if len(parts) > 2 else ''
+        rest = parts[3] if len(parts) > 3 else ''
+        if not code:
+            self._json({"ok": False, "msg": "missing code"}, 404); return
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b''
+        rid = uuid.uuid4().hex
+        entry = {"event": threading.Event(), "resp": None}
+        req = {"id": rid, "method": method,
+               "path": "/" + code + ("/" + rest if rest else "/"),
+               "query": u.query,
+               "headers": {k: v for k, v in self.headers.items()},
+               "body_b64": base64.b64encode(body).decode()}
+        with tv_lock:
+            tv_pending[rid] = entry
+            tv_queues.setdefault(code, deque()).append(req)
+            w = tv_waiters.get(code)
+        if w: w.set()
+        if not entry["event"].wait(25):
+            with tv_lock:
+                tv_pending.pop(rid, None)
+                q = tv_queues.get(code)
+                if q:
+                    try: q.remove(req)
+                    except ValueError: pass
+            self._json({"ok": False, "msg": "tv offline or timeout"}, 504); return
+        resp = entry["resp"] or {}
+        data = base64.b64decode(resp.get("body_b64") or "")
+        self.send_response(int(resp.get("status") or 502))
+        ct = resp.get("content_type")
+        if ct: self.send_header("Content-Type", ct)
+        for k, v in (resp.get("headers") or {}).items():
+            if k.lower() not in ("content-length", "content-type", "transfer-encoding", "connection"):
+                self.send_header(k, v)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if method != "HEAD":
+            self.wfile.write(data)
+    def _tv_poll(self, code):
+        if not code:
+            self._json({"req": None}); return
+        deadline = time.time() + 20
+        while True:
+            with tv_lock:
+                q = tv_queues.get(code)
+                if q:
+                    req = q.popleft()
+                    last_seen[code] = time.time()
+                    self._json({"req": req}); return
+                w = tv_waiters.setdefault(code, threading.Event())
+                w.clear()
+            remain = deadline - time.time()
+            if remain <= 0:
+                last_seen[code] = time.time()
+                self._json({"req": None}); return
+            w.wait(min(remain, 5))
     def do_GET(self):
         u = urlparse(self.path); q = parse_qs(u.query)
         code = (q.get("code") or [""])[0]
-        if u.path == "/poll":
+        if u.path.startswith("/tv/"):
+            self._tv_tunnel("GET")
+        elif u.path == "/tvpoll":
+            self._tv_poll(code)
+        elif u.path == "/poll":
             last_seen[code] = time.time()
             cmds = queues.pop(code, [])
             self._json({"cmds": cmds})
@@ -40,12 +110,24 @@ class H(BaseHTTPRequestHandler):
             self._json({"ok": True, "service": "xiaodu-relay"})
     def do_POST(self):
         u = urlparse(self.path)
+        if u.path.startswith("/tv/"):
+            self._tv_tunnel("POST"); return
         length = int(self.headers.get("Content-Length") or 0)
         try:
             data = json.loads(self.rfile.read(length) or b"{}")
         except Exception:
             data = {}
-        if u.path == "/send":
+        if u.path == "/tvresp":
+            rid = data.get("id", "")
+            with tv_lock:
+                entry = tv_pending.pop(rid, None)
+            if entry:
+                entry["resp"] = data
+                entry["event"].set()
+                self._json({"ok": True})
+            else:
+                self._json({"ok": False, "msg": "unknown or expired id"}, 404)
+        elif u.path == "/send":
             code = data.get("code", ""); cmd = data.get("cmd", "")
             if code and cmd:
                 queues.setdefault(code, []).append(cmd)
