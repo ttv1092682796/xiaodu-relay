@@ -45,7 +45,7 @@ class H(BaseHTTPRequestHandler):
             tv_queues.setdefault(code, deque()).append(req)
             w = tv_waiters.get(code)
         if w: w.set()
-        if not entry["event"].wait(25):
+        if not entry["event"].wait(55):
             with tv_lock:
                 tv_pending.pop(rid, None)
                 q = tv_queues.get(code)
