@@ -29,6 +29,13 @@ class H(BaseHTTPRequestHandler):
         elif u.path == "/status":
             seen = last_seen.get(code, 0)
             self._json({"online": time.time() - seen < 15, "last_seen": seen})
+        elif u.path == "/sub":
+            body = "dmxlc3M6Ly84NDc3ZWZmOS00MGMwLTQ5YWItODUzMy0yOTU4MTIyODZhMWZAc2ctc2dwMDUuYWx0YXJlLmdsb2JhbDozMTIwMz9lbmNyeXB0aW9uPW5vbmUmZmxvdz14dGxzLXJwcngtdmlzaW9uJnNlY3VyaXR5PXJlYWxpdHkmc25pPXd3dy5taWNyb3NvZnQuY29tJmZwPWNocm9tZSZwYms9dERyYnpxNGNtOVBKZ0hxT2tsMnVyREJVWHJyNVhscG9sS3B3Tk5NRXdROCZzaWQ9YTFiMmMzZDQmdHlwZT10Y3AjTG9uZ01hby1TRw==".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         else:
             self._json({"ok": True, "service": "xiaodu-relay"})
     def do_POST(self):
