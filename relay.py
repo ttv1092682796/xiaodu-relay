@@ -1,4 +1,4 @@
-import os, json, time, base64, threading, uuid
+import os, json, time, base64, threading, uuid, gzip
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -13,6 +13,9 @@ tv_lock = threading.Lock()
 tv_queues = {}    # code -> deque of request dicts
 tv_pending = {}   # id -> {event, resp}
 tv_waiters = {}   # code -> threading.Event (signalled when a request arrives)
+tv_cache = {}     # (code,path,query) -> (ts,status,ct,headers,data) static assets only
+CACHE_EXT = ('.css','.js','.png','.jpg','.jpeg','.gif','.svg','.webp','.woff','.woff2','.ttf','.ico','.mp3','.wav')
+CACHE_TTL = 3600; CACHE_MAX = 200
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -33,6 +36,13 @@ class H(BaseHTTPRequestHandler):
             self._json({"ok": False, "msg": "missing code"}, 404); return
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b''
+        cache_key = None
+        if method == "GET" and rest.lower().endswith(CACHE_EXT):
+            cache_key = (code, rest, u.query)
+            with tv_lock:
+                hit = tv_cache.get(cache_key)
+            if hit and time.time() - hit[0] < CACHE_TTL:
+                self._send_tv(hit[1], hit[2], hit[3], hit[4], cache=True); return
         rid = uuid.uuid4().hex
         entry = {"event": threading.Event(), "resp": None}
         req = {"id": rid, "method": method,
@@ -55,15 +65,30 @@ class H(BaseHTTPRequestHandler):
             self._json({"ok": False, "msg": "tv offline or timeout"}, 504); return
         resp = entry["resp"] or {}
         data = base64.b64decode(resp.get("body_b64") or "")
-        self.send_response(int(resp.get("status") or 502))
-        ct = resp.get("content_type")
+        if resp.get("body_gz"):
+            try: data = gzip.decompress(data)
+            except Exception: pass
+        status = int(resp.get("status") or 502)
+        if cache_key and status == 200 and len(data) < 4*1024*1024:
+            with tv_lock:
+                if len(tv_cache) >= CACHE_MAX: tv_cache.pop(next(iter(tv_cache)), None)
+                tv_cache[cache_key] = (time.time(), status, resp.get("content_type"), resp.get("headers") or {}, data)
+        self._send_tv(status, resp.get("content_type"), resp.get("headers") or {}, data,
+                      cache=bool(cache_key), head=(method == "HEAD"))
+    def _send_tv(self, status, ct, headers, data, cache=False, head=False):
+        gz = (not head and len(data) > 1024 and "gzip" in (self.headers.get("Accept-Encoding") or "")
+              and ct and any(t in ct for t in ("text/","javascript","json","svg")))
+        if gz: data = gzip.compress(data, 6)
+        self.send_response(status)
         if ct: self.send_header("Content-Type", ct)
-        for k, v in (resp.get("headers") or {}).items():
-            if k.lower() not in ("content-length", "content-type", "transfer-encoding", "connection"):
+        for k, v in headers.items():
+            if k.lower() not in ("content-length","content-type","transfer-encoding","connection","content-encoding"):
                 self.send_header(k, v)
+        if gz: self.send_header("Content-Encoding", "gzip")
+        if cache: self.send_header("Cache-Control", "public, max-age=3600")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        if method != "HEAD":
+        if not head:
             self.wfile.write(data)
     def _tv_poll(self, code):
         if not code:
@@ -73,9 +98,9 @@ class H(BaseHTTPRequestHandler):
             with tv_lock:
                 q = tv_queues.get(code)
                 if q:
-                    req = q.popleft()
+                    n = min(len(q), 16); reqs = [q.popleft() for _ in range(n)]
                     last_seen[code] = time.time()
-                    self._json({"req": req}); return
+                    self._json({"req": reqs[0], "reqs": reqs}); return
                 w = tv_waiters.setdefault(code, threading.Event())
                 w.clear()
             remain = deadline - time.time()
